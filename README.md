@@ -1,0 +1,19 @@
+# Gingerbread Village — Night of Lights
+
+A cozy winter-night mini-game built for Factory Guildmas Stop O.
+Collect falling candy, then spend it lighting up gingerbread houses one by one,
+until the whole village glows under the aurora.
+
+Play: (GitHub Pages link goes here once published)
+
+Built with Factory Workstreams: three agents built the scene, the village art
+and the gameplay in parallel on separate branches, then their pull requests
+were integrated into this repo.
+
+## Run locally
+
+Open `index.html` in a browser, or serve the folder:
+
+    python3 -m http.server 8000
+
+then visit http://localhost:8000. No build step and no dependencies.
