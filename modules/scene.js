@@ -18,6 +18,29 @@ let warmLight = null;
 let moonGroup = null;
 let haloMat = null;
 
+// ---- interaction (pointer-driven) + distant droid statue -----------------------------------
+let sceneRef = null;
+let terrainMesh = null;
+let lastState = null;
+let listenersAttached = false;
+
+const STATUE = { x: 1.5, z: -28.0 };
+
+// pointer NDC kept in sync by window listeners; smoothed toward a target each frame
+const pointer = { x: 0, y: 0, active: false };
+const pointerTarget = { x: 0, y: 0, active: false };
+
+// shooting-star pool (sprites, additive streak)
+const shootPool = [];
+let shootTexture = null;
+let nextShootAt = 8;
+let statueGroup = null;
+let statueBaseY = 0;
+let statueGlow = null;
+
+const raycaster = new THREE.Raycaster();
+const _proj = new THREE.Vector3();
+
 const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
 
 // ---------------------------------------------------------------------------------------------
@@ -117,6 +140,60 @@ function makeHaloTexture() {
   return tex;
 }
 
+// warm radial glow (droid beacon)
+function makeGlowTexture(r, gc, b) {
+  const s = 128;
+  const c = document.createElement('canvas');
+  c.width = c.height = s;
+  const g = c.getContext('2d');
+  const grad = g.createRadialGradient(s / 2, s / 2, 0, s / 2, s / 2, s / 2);
+  grad.addColorStop(0, `rgba(${r},${gc},${b},0.9)`);
+  grad.addColorStop(0.3, `rgba(${r},${gc},${b},0.4)`);
+  grad.addColorStop(0.7, `rgba(${r},${gc},${b},0.08)`);
+  grad.addColorStop(1, `rgba(${r},${gc},${b},0)`);
+  g.fillStyle = grad;
+  g.fillRect(0, 0, s, s);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+// shooting-star streak: bright comet head fading to a soft tail
+function makeStreakTexture() {
+  const w = 256, h = 64;
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const g = c.getContext('2d');
+  // horizontal brightness: transparent tail → bright head
+  const gh = g.createLinearGradient(0, 0, w, 0);
+  gh.addColorStop(0.0, 'rgba(170,200,255,0)');
+  gh.addColorStop(0.45, 'rgba(190,215,255,0.18)');
+  gh.addColorStop(0.78, 'rgba(235,245,255,0.75)');
+  gh.addColorStop(0.95, 'rgba(255,255,255,0.98)');
+  gh.addColorStop(1.0, 'rgba(255,255,255,0)');
+  g.fillStyle = gh;
+  g.fillRect(0, 0, w, h);
+  // soften top/bottom edges into a round streak
+  g.globalCompositeOperation = 'destination-in';
+  const gv = g.createLinearGradient(0, 0, 0, h);
+  gv.addColorStop(0, 'rgba(0,0,0,0)');
+  gv.addColorStop(0.5, 'rgba(0,0,0,1)');
+  gv.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = gv;
+  g.fillRect(0, 0, w, h);
+  // bright head bloom
+  g.globalCompositeOperation = 'lighter';
+  const hg = g.createRadialGradient(w * 0.9, h / 2, 0, w * 0.9, h / 2, h * 0.6);
+  hg.addColorStop(0, 'rgba(255,255,255,0.95)');
+  hg.addColorStop(0.5, 'rgba(220,235,255,0.35)');
+  hg.addColorStop(1, 'rgba(200,225,255,0)');
+  g.fillStyle = hg;
+  g.fillRect(0, 0, w, h);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
 // ---------------------------------------------------------------------------------------------
 // initScene — build the full environment
 // ---------------------------------------------------------------------------------------------
@@ -188,6 +265,8 @@ export function initScene(scene) {
     uGreen: { value: new THREE.Color(0x60ffb0) },
     uTeal: { value: new THREE.Color(0x60d8ff) },
     uViolet: { value: new THREE.Color(0xb884ff) },
+    uPointer: { value: new THREE.Vector2(0, 0) },
+    uPointerActive: { value: 0 },
   };
   auroraMat = new THREE.ShaderMaterial({
     transparent: true,
@@ -210,26 +289,42 @@ export function initScene(scene) {
       uniform vec3 uGreen;
       uniform vec3 uTeal;
       uniform vec3 uViolet;
+      uniform vec2 uPointer;
+      uniform float uPointerActive;
+
+      // pointer proximity in screen-ish space (0 = far, ~1 = at cursor)
+      float pointerProx(vec2 uv) {
+        vec2 pv = uPointer * 0.5 + 0.5;
+        vec2 d = vec2((uv.x - pv.x) * 1.7, uv.y - pv.y);
+        return uPointerActive * exp(-dot(d, d) * 7.0);
+      }
 
       float ribbon(vec2 uv, float cy, float th, float freq, float sp, float ph) {
+        float prox = pointerProx(uv);
+        // ribbons bend vertically toward the cursor near it
+        float bend = prox * (uPointer.y * 0.5 + 0.5 - uv.y) * 0.09;
         float wob = sin(uv.x * freq + uTime * sp + ph) * 0.055
-                  + sin(uv.x * freq * 2.3 - uTime * sp * 1.7 + ph * 1.9) * 0.022;
+                  + sin(uv.x * freq * 2.3 - uTime * sp * 1.7 + ph * 1.9) * 0.022
+                  + bend;
         float y = abs(uv.y - (cy + wob)) / th;
         float body = pow(smoothstep(1.0, 0.0, y), 1.6);
         // broad, irregular vertical folds (not a regular barcode)
         float rays = 0.55 + 0.45
           * (0.5 + 0.5 * sin(uv.x * 34.0 + uTime * 0.45 + ph))
           * (0.6 + 0.4 * sin(uv.x * 13.0 - uTime * 0.32 + ph * 2.0));
-        return body * rays;
+        return body * rays * (1.0 + prox * 0.85);
       }
       void main() {
         vec2 uv = vUv;
+        float prox = pointerProx(uv);
         float intensity = 0.08 + 0.92 * pow(clamp(uProgress, 0.0, 1.0), 0.9);
         float g = ribbon(uv, 0.44, 0.19, 6.0, 0.35, 0.0);
         float c = ribbon(uv, 0.57, 0.17, 7.5, 0.50, 1.9);
         float v = ribbon(uv, 0.70, 0.15, 5.0, 0.28, 3.6);
         vec3 col = uGreen * g + uTeal * c * 0.80 + uViolet * v * 0.70;
         col *= intensity * 0.95;
+        // a soft bloom of light right around the cursor
+        col += (uGreen * 0.35 + uTeal * 0.4) * prox * 0.09;
         // soft edges so the plane never shows a hard border
         float edge = smoothstep(0.0, 0.10, uv.x) * smoothstep(1.0, 0.90, uv.x);
         edge *= smoothstep(0.0, 0.14, uv.y) * smoothstep(1.0, 0.72, uv.y);
@@ -297,6 +392,8 @@ export function initScene(scene) {
     uniforms: {
       uTime: { value: 0 },
       uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
+      uPointer: { value: new THREE.Vector2(0, 0) },
+      uPointerActive: { value: 0 },
     },
     vertexShader: /* glsl */`
       attribute float aSize;
@@ -305,14 +402,21 @@ export function initScene(scene) {
       attribute vec3 aColor;
       uniform float uTime;
       uniform float uPixelRatio;
+      uniform vec2 uPointer;
+      uniform float uPointerActive;
       varying vec3 vColor;
       varying float vTw;
       void main() {
         vColor = aColor;
         vTw = 0.45 + 0.55 * (0.5 + 0.5 * sin(uTime * aSpeed + aPhase));
         vec4 mv = modelViewMatrix * vec4(position, 1.0);
-        gl_PointSize = aSize * uPixelRatio * (0.72 + 0.55 * vTw);
-        gl_Position = projectionMatrix * mv;
+        vec4 clip = projectionMatrix * mv;
+        vec2 ndc = clip.xy / max(0.0001, clip.w);
+        // stars near the cursor twinkle brighter and grow
+        float prox = uPointerActive * smoothstep(0.42, 0.0, distance(ndc, uPointer));
+        vTw = min(1.5, vTw + prox * 0.85);
+        gl_PointSize = aSize * uPixelRatio * (0.72 + 0.55 * vTw) * (1.0 + prox * 1.3);
+        gl_Position = clip;
       }
     `,
     fragmentShader: /* glsl */`
@@ -372,6 +476,8 @@ export function initScene(scene) {
     color: 0xd7e5f7, roughness: 1.0, metalness: 0.0,
   }));
   ground.receiveShadow = false;
+  ground.userData.sceneOwned = true;
+  terrainMesh = ground;
   scene.add(ground);
 
   // ---- pines (instanced: foliage, snow caps, trunks) ---------------------------------------
@@ -393,6 +499,12 @@ export function initScene(scene) {
   // a couple framing the foreground edges
   placements.push({ x: -9.5, z: 5.5, s: 1.5, rot: 0.6 });
   placements.push({ x: 10.5, z: 6.0, s: 1.35, rot: 2.1 });
+  // keep a clear clearing around the droid statue so it always reads
+  const cleared = placements.filter(
+    (pl) => (pl.x - STATUE.x) ** 2 + (pl.z - STATUE.z) ** 2 > 6.0 ** 2
+  );
+  placements.length = 0;
+  placements.push(...cleared);
 
   // one pine geometry: 3 conical tiers + trunk; snow caps as a second geometry
   const tiers = [
@@ -486,6 +598,8 @@ export function initScene(scene) {
     uniform float uPixelRatio;
     uniform float uPersp;
     uniform float uSway;
+    uniform vec2 uPointer;
+    uniform float uPointerActive;
     varying float vAlpha;
     void main() {
       vec3 p = position;
@@ -494,9 +608,15 @@ export function initScene(scene) {
       p.x += sin(uTime * 0.5 + aPhase) * uSway;
       p.z += cos(uTime * 0.4 + aPhase * 1.3) * uSway * 0.5;
       vec4 mv = modelViewMatrix * vec4(p, 1.0);
-      gl_PointSize = aSize * uPersp * uPixelRatio / max(0.6, -mv.z);
-      gl_Position = projectionMatrix * mv;
-      vAlpha = 0.55 + 0.45 * (0.5 + 0.5 * sin(uTime * 0.8 + aPhase));
+      vec4 clip = projectionMatrix * mv;
+      vec2 ndc = clip.xy / max(0.0001, clip.w);
+      // flakes near the cursor swirl and get nudged aside
+      float prox = uPointerActive * smoothstep(0.4, 0.0, distance(ndc, uPointer));
+      float ang = aPhase + uTime * 2.0;
+      clip.xy += prox * vec2(cos(ang), sin(ang)) * 0.06 * clip.w;
+      gl_PointSize = aSize * uPersp * uPixelRatio / max(0.6, -mv.z) * (1.0 + prox * 0.5);
+      gl_Position = clip;
+      vAlpha = 0.55 + 0.45 * (0.5 + 0.5 * sin(uTime * 0.8 + aPhase)) + prox * 0.4;
     }
   `;
   const snowFrag = /* glsl */`
@@ -539,6 +659,8 @@ export function initScene(scene) {
         uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
         uPersp: { value: 1000 },
         uSway: { value: sway },
+        uPointer: { value: new THREE.Vector2(0, 0) },
+        uPointerActive: { value: 0 },
       },
       vertexShader: snowVert,
       fragmentShader: snowFrag,
@@ -586,16 +708,239 @@ export function initScene(scene) {
   warmLight = new THREE.PointLight(0xffb060, 0, 20, 2);
   warmLight.position.set(0, 2.2, 2.2);
   scene.add(warmLight);
+
+  // ---- distant Droid statue: the Guildmas droid icon as emissive orange cubes -----------------
+  // 7x7 pixel matrix (rows top->bottom), standing on a hill well behind the village.
+  const DROID = [
+    [3],
+    [3],
+    [2, 3, 4],
+    [0, 1, 2, 3, 4, 5, 6],
+    [2, 3, 4],
+    [3],
+    [3],
+  ];
+  const cell = 0.38;
+  const rows = DROID.length;
+  const filled = [];
+  for (let r = 0; r < rows; r++) for (const c of DROID[r]) filled.push({ r, c });
+
+  const cubeGeo = new THREE.BoxGeometry(cell * 0.94, cell * 0.94, cell * 0.7);
+  const droidMat = new THREE.MeshStandardMaterial({
+    color: 0xff5a00, emissive: 0xff5a00, emissiveIntensity: 1.35,
+    roughness: 0.5, metalness: 0.05,
+  });
+  const droid = new THREE.InstancedMesh(cubeGeo, droidMat, filled.length);
+  const dm = new THREE.Matrix4();
+  filled.forEach((fx, i) => {
+    const localX = (fx.c - 3) * cell;
+    const localY = (rows - 1 - fx.r) * cell + cell / 2;
+    dm.makeTranslation(localX, localY, 0);
+    droid.setMatrixAt(i, dm);
+  });
+  droid.instanceMatrix.needsUpdate = true;
+  droid.frustumCulled = false;
+  droid.userData.sceneOwned = true;
+
+  // snow dusting on pixels whose cell above is empty
+  const topPixels = [];
+  for (let r = 0; r < rows; r++) {
+    for (const c of DROID[r]) {
+      const above = r > 0 ? DROID[r - 1] : [];
+      if (!above.includes(c)) topPixels.push({ r, c });
+    }
+  }
+  const dustGeo = new THREE.BoxGeometry(cell * 0.88, cell * 0.2, cell * 0.62);
+  const dustMat = new THREE.MeshStandardMaterial({
+    color: 0xeaf2ff, roughness: 0.9, emissive: 0x1b2636, emissiveIntensity: 0.25,
+  });
+  const dust = new THREE.InstancedMesh(dustGeo, dustMat, topPixels.length);
+  topPixels.forEach((fx, i) => {
+    const localX = (fx.c - 3) * cell;
+    const localY = (rows - 1 - fx.r) * cell + cell * 0.9;
+    dm.makeTranslation(localX, localY, 0);
+    dust.setMatrixAt(i, dm);
+  });
+  dust.instanceMatrix.needsUpdate = true;
+  dust.frustumCulled = false;
+
+  statueGroup = new THREE.Group();
+  statueGroup.add(droid, dust);
+  statueBaseY = terrainHeight(STATUE.x, STATUE.z);
+  statueGroup.position.set(STATUE.x, statueBaseY, STATUE.z);
+  statueGroup.rotation.y = -0.32;   // face roughly toward the camera
+  statueGroup.userData.sceneOwned = true;
+  scene.add(statueGroup);
+
+  // soft warm beacon: modest point light + additive halo
+  const droidLight = new THREE.PointLight(0xff7a2a, 6, 7, 2);
+  droidLight.position.set(STATUE.x, statueBaseY + 1.0, STATUE.z + 0.5);
+  scene.add(droidLight);
+  statueGlow = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: makeGlowTexture(255, 122, 42), transparent: true, depthWrite: false,
+    blending: THREE.AdditiveBlending, opacity: 0.55, fog: false,
+  }));
+  statueGlow.scale.set(4.2, 4.2, 1);
+  statueGlow.position.set(STATUE.x, statueBaseY + 0.95, STATUE.z);
+  statueGlow.renderOrder = 7;
+  scene.add(statueGlow);
+
+  // ---- shooting stars (sprite streak pool) --------------------------------------------------
+  shootTexture = makeStreakTexture();
+  shootPool.length = 0;
+  for (let i = 0; i < 3; i++) {
+    const mat = new THREE.SpriteMaterial({
+      map: shootTexture, transparent: true, depthWrite: false,
+      depthTest: false,   // distant sky phenomenon — never hide behind the treeline
+      blending: THREE.AdditiveBlending, fog: false, opacity: 0,
+    });
+    const sp = new THREE.Sprite(mat);
+    sp.scale.set(18, 0.9, 1);
+    sp.visible = false;
+    sp.renderOrder = 8;
+    sp.userData = { active: false, age: 0, dur: 1, from: new THREE.Vector3(), to: new THREE.Vector3() };
+    scene.add(sp);
+    shootPool.push(sp);
+  }
+  nextShootAt = 6 + Math.random() * 8;
+
+  // ---- pointer listeners (interactivity; documented in notes) --------------------------------
+  sceneRef = scene;
+  attachListeners();
 }
+
+// ---------------------------------------------------------------------------------------------
+// Pointer interaction helpers
+// ---------------------------------------------------------------------------------------------
+function attachListeners() {
+  if (typeof window === 'undefined' || listenersAttached) return;
+  window.addEventListener('pointermove', onPointerMove, { passive: true });
+  window.addEventListener('pointerdown', onSkyPointerDown);
+  window.addEventListener('blur', () => { pointerTarget.active = false; });
+  listenersAttached = true;
+}
+
+function onPointerMove(e) {
+  const w = window.innerWidth || 1;
+  const h = window.innerHeight || 1;
+  pointerTarget.x = (e.clientX / w) * 2 - 1;
+  pointerTarget.y = -(e.clientY / h) * 2 + 1;
+  pointerTarget.active = true;
+}
+
+// Spawn a shooting star only for clicks that land on empty sky: not on the HUD,
+// not below the horizon, not on a house, the statue, the terrain, or a candy.
+function onSkyPointerDown(e) {
+  const game = window.__game;
+  if (!game || !game.camera || !sceneRef) return;
+  const dom = game.renderer && game.renderer.domElement;
+  if (dom && e.target && e.target !== dom) return;  // ignore HUD / DOM overlay clicks
+  if (e.button !== undefined && e.button !== 0) return;
+
+  const w = window.innerWidth || 1;
+  const h = window.innerHeight || 1;
+  const ndc = { x: (e.clientX / w) * 2 - 1, y: -(e.clientY / h) * 2 + 1 };
+
+  const cam = game.camera;
+  cam.updateMatrixWorld();
+  raycaster.setFromCamera(ndc, cam);
+  if (raycaster.ray.direction.y < 0.02) return;   // points at/below the horizon
+
+  // occlusion: houses (village tags meshes with houseIndex), terrain, statue
+  const blockers = [];
+  sceneRef.traverse((o) => {
+    if (o.userData && o.userData.houseIndex !== undefined) blockers.push(o);
+  });
+  if (terrainMesh) blockers.push(terrainMesh);
+  if (statueGroup) blockers.push(statueGroup);
+  if (blockers.length && raycaster.intersectObjects(blockers, true).length) return;
+
+  // candy clicks: gameplay picks candy by screen-space proximity
+  const st = lastState;
+  if (st && st.spawned) {
+    for (const c of st.spawned) {
+      if (!c.mesh) continue;
+      _proj.copy(c.mesh.position).project(cam);
+      if (Math.abs(_proj.x - ndc.x) < 0.07 && Math.abs(_proj.y - ndc.y) < 0.07) return;
+    }
+  }
+  spawnShootingStar();
+}
+
+function spawnShootingStar() {
+  const game = window.__game;
+  const cam = game && game.camera;
+  if (!cam) return;
+  const s = shootPool.find((p) => !p.userData.active);
+  if (!s) return;
+  cam.updateMatrixWorld();
+
+  // place it in the world sky band the camera actually sees (dir.y ~ 0.10..0.18),
+  // not in camera-local space — the camera is pitched down.
+  const sx = (Math.random() * 2 - 1) * 35;
+  const sy = 13 + Math.random() * 4;
+  const sz = -100 - Math.random() * 6;
+  const from = new THREE.Vector3(sx, sy, sz);
+  const to = new THREE.Vector3(
+    sx + (6 + Math.random() * 8),
+    sy - (4 + Math.random() * 3),
+    sz,
+  );
+
+  // screen angle so the streak lies along its motion
+  const a = from.clone().project(cam);
+  const b = to.clone().project(cam);
+  const angle = Math.atan2(
+    (b.y - a.y) * (window.innerHeight || 1),
+    (b.x - a.x) * (window.innerWidth || 1),
+  );
+  s.material.rotation = angle;
+  const len = from.distanceTo(to) * 2.4;
+  s.scale.set(Math.max(9, len), 1.4, 1);
+  s.position.copy(from);
+  s.visible = true;
+  s.material.opacity = 0;
+  Object.assign(s.userData, {
+    active: true, age: 0, dur: 0.8 + Math.random() * 0.45, from, to,
+  });
+}
+
+function updateShootingStars(dt) {
+  for (const s of shootPool) {
+    const u = s.userData;
+    if (!u.active) continue;
+    u.age += dt;
+    const k = u.age / u.dur;
+    if (k >= 1) {
+      u.active = false;
+      s.visible = false;
+      continue;
+    }
+    s.position.lerpVectors(u.from, u.to, k);
+    const op = k < 0.15 ? k / 0.15 : 1 - (k - 0.15) / 0.85;
+    s.material.opacity = Math.max(0, op) * 0.95;
+  }
+}
+
+const _pv = new THREE.Vector2();
 
 // ---------------------------------------------------------------------------------------------
 // updateScene
 // ---------------------------------------------------------------------------------------------
 export function updateScene(dt, state) {
   t += dt;
+  lastState = state;
   const p = clamp01(state && typeof state.progress === 'number' ? state.progress : 0);
   const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
   const persp = (window.innerHeight || 800) / (2 * Math.tan(THREE.MathUtils.degToRad(22.5)));
+
+  // smoothly chase the pointer so the environment eases rather than snaps
+  const ease = 1 - Math.pow(0.008, dt);
+  pointer.x += (pointerTarget.x - pointer.x) * ease;
+  pointer.y += (pointerTarget.y - pointer.y) * ease;
+  pointer.active = pointerTarget.active;
+  const pAct = pointer.active ? 1 : 0;
+  _pv.set(pointer.x, pointer.y);
 
   if (skyMat) {
     skyMat.uniforms.uTime.value = t;
@@ -604,21 +949,43 @@ export function updateScene(dt, state) {
   if (auroraMat) {
     auroraMat.uniforms.uTime.value = t;
     auroraMat.uniforms.uProgress.value = p;
+    auroraMat.uniforms.uPointer.value.copy(_pv);
+    auroraMat.uniforms.uPointerActive.value = pAct;
   }
   if (starMat) {
     starMat.uniforms.uTime.value = t;
     starMat.uniforms.uPixelRatio.value = pixelRatio;
+    starMat.uniforms.uPointer.value.copy(_pv);
+    starMat.uniforms.uPointerActive.value = pAct;
   }
   if (groundSparkleMat) {
     groundSparkleMat.uniforms.uTime.value = t;
     groundSparkleMat.uniforms.uPixelRatio.value = pixelRatio;
+    groundSparkleMat.uniforms.uPointer.value.copy(_pv);
+    groundSparkleMat.uniforms.uPointerActive.value = pAct;
   }
   for (const m of snowMats) {
     m.uniforms.uTime.value = t;
     m.uniforms.uPixelRatio.value = pixelRatio;
     m.uniforms.uPersp.value = persp;
+    m.uniforms.uPointer.value.copy(_pv);
+    m.uniforms.uPointerActive.value = pAct;
   }
   if (warmLight) warmLight.intensity = p * p * 14;
   if (haloMat) haloMat.opacity = 0.72 + 0.07 * Math.sin(t * 0.5);
   if (moonGroup) moonGroup.rotation.z = Math.sin(t * 0.05) * 0.01;
+
+  // droid statue: gentle bob + slow turn, halo pulse
+  if (statueGroup) {
+    statueGroup.position.y = statueBaseY + Math.sin(t * 0.9) * 0.045;
+    statueGroup.rotation.y = -0.32 + Math.sin(t * 0.45) * 0.14;
+  }
+  if (statueGlow) statueGlow.material.opacity = 0.5 + 0.08 * Math.sin(t * 1.4);
+
+  // occasional shooting star on its own timer
+  if (t >= nextShootAt) {
+    spawnShootingStar();
+    nextShootAt = t + 8 + Math.random() * 12;
+  }
+  updateShootingStars(dt);
 }
