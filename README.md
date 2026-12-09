@@ -4,7 +4,8 @@ A cozy winter-night mini-game built for Factory Guildmas Stop O.
 Collect falling candy, then spend it lighting up gingerbread houses one by one,
 until the whole village glows under the aurora.
 
-Play: (GitHub Pages link goes here once published)
+Play: https://cipoklean.eu.cc/guildmas-gingerbread-village/
+(also at https://cipoklean.github.io/guildmas-gingerbread-village/)
 
 Built with Factory Workstreams: three agents built the scene, the village art
 and the gameplay in parallel on separate branches, then their pull requests
