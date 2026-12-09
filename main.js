@@ -40,10 +40,37 @@ window.addEventListener('pointerdown', (e) => {
   onPointerDown(state, ndc, camera, pickHouse);
 });
 
+// Subtle pointer parallax: the camera drifts toward the cursor and idles with
+// a gentle sway, so the diorama feels alive even before anything is clicked.
+const camBase = new THREE.Vector3(0, 4.2, 12.5);
+const lookBase = new THREE.Vector3(0, 1.3, 0);
+let pointerX = 0;
+let pointerY = 0;
+window.addEventListener('pointermove', (e) => {
+  pointerX = (e.clientX / window.innerWidth) * 2 - 1;
+  pointerY = -(e.clientY / window.innerHeight) * 2 + 1;
+});
+
 const clock = new THREE.Clock();
 function frame() {
   const dt = Math.min(0.05, clock.getDelta());
   state.time += dt;
+  const t = performance.now() / 1000;
+
+  const ease = 1 - Math.pow(0.002, dt);
+  camera.position.lerp(
+    new THREE.Vector3(
+      camBase.x + pointerX * 0.9 + Math.sin(t * 0.23) * 0.12,
+      camBase.y + pointerY * 0.45 + Math.sin(t * 0.31) * 0.06,
+      camBase.z
+    ),
+    ease
+  );
+  camera.lookAt(
+    lookBase.x + pointerX * 0.18,
+    lookBase.y + pointerY * 0.09,
+    lookBase.z
+  );
 
   updateGame(dt, state, camera);
   updateScene(dt, state);
